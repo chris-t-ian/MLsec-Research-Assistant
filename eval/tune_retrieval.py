@@ -6,6 +6,8 @@ Usage:
         --grid top_k=5,8,12 --grid fetch_k=30,60 --grid max_chunks_per_paper=2,3
     uv run python eval/tune_retrieval.py --limit 5 --grid top_k=5,8
     uv run python eval/tune_retrieval.py --resume eval/results/tuning-20261123-100000
+    uv run python eval/tune_retrieval.py --strategies full_tuned \
+        --rewrites-from eval/results/tuning-20261204-141651     # same rewrites, new index
     uv run python eval/tune_retrieval.py --split test --final \
         --strategies baseline_dense full full_tuned             # confirm the dev choice
 
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import shutil
 import sys
 from pathlib import Path
 
@@ -110,6 +113,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     p.add_argument("--reference", default=REFERENCE, help=f"comparison base (default {REFERENCE})")
     p.add_argument("--resume", type=Path, help="tuning run directory to continue")
+    p.add_argument(
+        "--rewrites-from",
+        type=Path,
+        metavar="RUN_DIR",
+        help="start a new run with the rewrite cache of RUN_DIR, so query rewrites and "
+        "filters are identical (compares index/retrieval changes without LLM noise or cost)",
+    )
     p.add_argument("--gold", type=Path, default=DEFAULT_GOLD)
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p.add_argument("--resamples", type=int, default=DEFAULT_RESAMPLES)
@@ -175,10 +185,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         settings = get_settings()
         if args.resume:
-            if args.strategies or args.grid or args.questions or args.limit:
+            if args.strategies or args.grid or args.questions or args.limit or args.rewrites_from:
                 raise TuningError(
                     "--resume reuses the run's manifest; do not combine it with "
-                    "--strategies/--grid/--questions/--limit"
+                    "--strategies/--grid/--questions/--limit/--rewrites-from"
                 )
             run_dir = args.resume
             manifest = load_manifest(run_dir)
@@ -190,9 +200,19 @@ def main(argv: list[str] | None = None) -> int:
             if manifest.split == "test":
                 append_test_log(TEST_LOG, manifest, run_dir, "resume")
         else:
+            seed_cache = None
+            if args.rewrites_from:
+                seed_cache = args.rewrites_from / LLM_CACHE_FILE
+                if not seed_cache.is_file():
+                    raise TuningError(f"no {LLM_CACHE_FILE} in {args.rewrites_from}")
+                if load_manifest(args.rewrites_from).rewriter_model != rewriter_model(settings):
+                    raise TuningError("--rewrites-from run used another rewriter model")
             manifest = new_manifest(args, settings)
             run_dir = RESULTS_DIR / manifest.run_id
             save_manifest(run_dir, manifest)
+            if seed_cache is not None:
+                shutil.copyfile(seed_cache, run_dir / LLM_CACHE_FILE)
+                print(f"Rewrite cache copied from {_rel(args.rewrites_from)}")
             if manifest.split == "test":
                 append_test_log(TEST_LOG, manifest, run_dir, "start")
             gold_path = args.gold
