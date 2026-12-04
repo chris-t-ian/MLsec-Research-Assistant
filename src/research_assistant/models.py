@@ -17,6 +17,9 @@ Topic = Literal[
     "model_inversion",
     "data_extraction",
     "prompt_injection",
+    "adversarial_examples",
+    "poisoning_backdoors",
+    "unlearning",
     "other",
 ]
 

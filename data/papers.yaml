@@ -202,3 +202,27 @@
 
 - {arxiv_id: "2212.10986", topic: other}
 - {arxiv_id: "2404.09932", topic: other}  # unverified
+
+# mlsec.org additions (2026-12-04): papers from https://mlsec.org/pubs.html on attacks on and
+# privacy of ML. arXiv ID from Semantic Scholar title match, title confirmed on the arXiv API.
+- {arxiv_id: "2108.11577", topic: unlearning}
+- {arxiv_id: "2210.09126", topic: unlearning}
+- {arxiv_id: "2608.02052", topic: data_extraction}
+- {arxiv_id: "2409.11026", topic: prompt_injection}
+- {arxiv_id: "1704.08996", topic: adversarial_examples}
+- {arxiv_id: "1905.12386", topic: adversarial_examples}
+- {arxiv_id: "2205.12543", topic: adversarial_examples}
+- {arxiv_id: "2303.14443", topic: adversarial_examples}
+- {arxiv_id: "2010.09569", topic: adversarial_examples}
+- {arxiv_id: "2401.06122", topic: adversarial_examples}
+- {arxiv_id: "2504.15942", topic: adversarial_examples}
+- {arxiv_id: "2310.15085", topic: adversarial_examples}
+- {arxiv_id: "2605.01098", topic: adversarial_examples}
+- {arxiv_id: "1811.09985", topic: poisoning_backdoors}
+- {arxiv_id: "2003.08633", topic: poisoning_backdoors}
+- {arxiv_id: "2304.08411", topic: poisoning_backdoors}
+- {arxiv_id: "2010.09470", topic: other}
+- {arxiv_id: "1906.02108", topic: other}
+- {arxiv_id: "2605.22568", topic: other}
+- {arxiv_id: "2605.29979", topic: other}
+- {arxiv_id: "2607.23147", topic: other}
