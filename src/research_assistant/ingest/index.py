@@ -2,7 +2,10 @@
 
 Layout under ``index_dir``:
 
-    chroma/    persistent Chroma collection; ids are chunk ids, cosine space
+    chroma/    persistent Chroma collection, cosine space. One record per *window* of a
+               chunk (``<chunk id>#w<i>``): long chunks are split into windows that fit the
+               embedding model's input length (see ingest/windows.py), every record carries
+               the whole chunk text and ``parent_id``; a chunk scores as its best window
     bm25.pkl   tokenized chunks + chunk data (plain builtins only, loaded with a
                restricted unpickler); the BM25 model is rebuilt from it on load
 
@@ -28,6 +31,7 @@ from rank_bm25 import BM25Okapi
 
 from research_assistant.config import RetrievalConfig
 from research_assistant.ingest.chunking import QUARANTINED
+from research_assistant.ingest.windows import window_spans
 from research_assistant.models import Chunk, ScoredChunk
 
 logger = logging.getLogger(__name__)
@@ -39,6 +43,12 @@ FLAG_SEP = ","
 # Bump when tokenize() changes: an index built with another version must be rebuilt.
 TOKENIZER_VERSION = 1
 _BM25_FORMAT = 1
+# Bump when the Chroma record layout changes: an index with another layout must be rebuilt.
+CHROMA_LAYOUT = "windows-v1"
+WINDOW_SEP = "#w"
+# Dense search queries this many windows per wanted chunk, then keeps the best per chunk.
+DENSE_OVERSAMPLE = 3
+_DENSE_ROUNDS = 3
 
 
 class ChunkIndexError(RuntimeError):
@@ -60,11 +70,28 @@ class Embedder(Protocol):
     def embed_query(self, text: str) -> list[float]: ...
 
 
+@runtime_checkable
+class WindowingEmbedder(Embedder, Protocol):
+    """An embedder that knows its input length and splits long texts into windows."""
+
+    def window_spans(self, text: str) -> list[tuple[int, int]]: ...
+
+
+def document_windows(embedder: Embedder, text: str) -> list[tuple[int, int]]:
+    """Character spans of the windows ``embedder`` embeds for ``text`` (whole text if it
+    cannot split)."""
+    if isinstance(embedder, WindowingEmbedder):
+        return embedder.window_spans(text) or [(0, len(text))]
+    return [(0, len(text))]
+
+
 class SentenceTransformerEmbedder:
     """Local sentence-transformers model with L2-normalized embeddings.
 
     ``query_instruction`` is prepended to queries only (BGE-style asymmetric retrieval).
     The model is loaded on first use, so constructing the embedder is cheap.
+    :meth:`window_spans` splits texts longer than the model's ``max_seq_length`` into
+    windows of its own tokens, overlapping by ``window_overlap`` tokens.
     """
 
     def __init__(
@@ -73,16 +100,23 @@ class SentenceTransformerEmbedder:
         query_instruction: str = "",
         batch_size: int = 32,
         device: str | None = None,
+        window_overlap: int = 64,
     ) -> None:
         self._model_name = model_name
         self._query_instruction = query_instruction
         self._batch_size = batch_size
         self._device = device
+        self._window_overlap = window_overlap
         self._model: Any = None
 
     @classmethod
     def from_config(cls, cfg: RetrievalConfig) -> SentenceTransformerEmbedder:
-        return cls(cfg.embedding_model, cfg.query_instruction, cfg.embedding_batch_size)
+        return cls(
+            cfg.embedding_model,
+            cfg.query_instruction,
+            cfg.embedding_batch_size,
+            window_overlap=cfg.embedding_window_overlap,
+        )
 
     @property
     def model_name(self) -> str:
@@ -111,6 +145,27 @@ class SentenceTransformerEmbedder:
 
     def embed_query(self, text: str) -> list[float]:
         return self._encode([self._query_instruction + text])[0]
+
+    @property
+    def max_input_tokens(self) -> int:
+        """Text tokens per input: ``max_seq_length`` minus the special tokens added."""
+        model = self._load()
+        specials = model.tokenizer.num_special_tokens_to_add(pair=False)
+        return int(model.max_seq_length) - int(specials)
+
+    @property
+    def window_overlap(self) -> int:
+        return self._window_overlap
+
+    def token_offsets(self, text: str) -> list[tuple[int, int]]:
+        """Character offsets of the model's tokens of ``text`` (no special tokens)."""
+        enc = self._load().tokenizer(
+            text, add_special_tokens=False, return_offsets_mapping=True, verbose=False
+        )
+        return [(int(s), int(e)) for s, e in enc["offset_mapping"]]
+
+    def window_spans(self, text: str) -> list[tuple[int, int]]:
+        return window_spans(text, self.token_offsets, self.max_input_tokens, self._window_overlap)
 
 
 # --------------------------------------------------------------------------- tokenizer
@@ -318,6 +373,10 @@ def chunk_metadata(chunk: Chunk, topic: str) -> dict[str, str | int | bool]:
     return meta
 
 
+def window_id(chunk_id: str, window: int) -> str:
+    return f"{chunk_id}{WINDOW_SEP}{window}"
+
+
 def chunk_from_record(chunk_id: str, text: str, meta: dict[str, Any]) -> Chunk:
     authors = str(meta.get("authors") or "")
     flags = str(meta.get("flags") or "")
@@ -365,13 +424,19 @@ class ChunkIndex:
             name=collection_name,
             embedding_function=None,  # we always pass embeddings explicitly
             configuration={"hnsw": {"space": "cosine"}},
-            metadata={"embedding_model": embedder.model_name},
+            metadata={"embedding_model": embedder.model_name, "layout": CHROMA_LAYOUT},
         )
-        stored = (self._collection.metadata or {}).get("embedding_model")
+        stored_meta = self._collection.metadata or {}
+        stored = stored_meta.get("embedding_model")
         if stored != embedder.model_name:
             raise ChunkIndexError(
                 f"Index was built with embedding model {stored!r}, not "
                 f"{embedder.model_name!r}; rebuild it with scripts/ingest.py --rebuild"
+            )
+        if stored_meta.get("layout") != CHROMA_LAYOUT:
+            raise ChunkIndexError(
+                f"Index has record layout {stored_meta.get('layout')!r}, not "
+                f"{CHROMA_LAYOUT!r}; rebuild it with scripts/ingest.py --rebuild"
             )
         self._bm25 = BM25Store(index_dir / BM25_FILE)
 
@@ -395,15 +460,23 @@ class ChunkIndex:
         """Insert or overwrite chunks by id in both indexes. Returns the number written."""
         if not chunks:
             return 0
-        embeddings = self.embedder.embed_documents([c.text for c in chunks])
+        # Windows from an older version of these chunks may outnumber the new ones.
+        self._collection.delete(where={"parent_id": {"$in": [c.id for c in chunks]}})
+        records: list[tuple[str, Chunk, dict[str, str | int | bool], str]] = []
+        for c in chunks:
+            meta = chunk_metadata(c, topic)
+            for w, (s, e) in enumerate(document_windows(self.embedder, c.text)):
+                window_meta = {**meta, "parent_id": c.id, "window": w, "win_start": s, "win_end": e}
+                records.append((window_id(c.id, w), c, window_meta, c.text[s:e]))
+        embeddings = self.embedder.embed_documents([r[3] for r in records])
         batch = self._client.get_max_batch_size()
-        for lo in range(0, len(chunks), batch):
-            part = chunks[lo : lo + batch]
+        for lo in range(0, len(records), batch):
+            part = records[lo : lo + batch]
             self._collection.upsert(
-                ids=[c.id for c in part],
-                documents=[c.text for c in part],
+                ids=[r[0] for r in part],
+                documents=[r[1].text for r in part],
                 embeddings=embeddings[lo : lo + batch],  # type: ignore[arg-type]
-                metadatas=[chunk_metadata(c, topic) for c in part],  # type: ignore[misc]
+                metadatas=[r[2] for r in part],  # type: ignore[misc]
             )
         self._bm25.upsert(chunks, topic)
         self._maybe_save()
@@ -438,6 +511,11 @@ class ChunkIndex:
     # ------------------------------------------------------------------ reads
 
     def count(self) -> int:
+        """Number of indexed chunks (not Chroma window records)."""
+        return len(self._bm25)
+
+    def window_count(self) -> int:
+        """Number of Chroma records, i.e. embedded windows."""
         return self._collection.count()
 
     def paper_ids(self) -> set[str]:
@@ -446,7 +524,7 @@ class ChunkIndex:
 
     def get(self, chunk_id: str) -> tuple[Chunk, dict[str, Any]] | None:
         """A stored chunk and its raw Chroma metadata, or None."""
-        res = self._collection.get(ids=[chunk_id], include=["documents", "metadatas"])
+        res = self._collection.get(ids=[window_id(chunk_id, 0)], include=["documents", "metadatas"])
         if not res["ids"]:
             return None
         meta = dict(res["metadatas"][0])  # type: ignore[index]
@@ -464,13 +542,13 @@ class ChunkIndex:
         where: dict[str, Any] | None = None,
         query_is_passage: bool = False,
     ) -> list[ScoredChunk]:
-        """Top-``k`` chunks by cosine similarity.
+        """Top-``k`` chunks by cosine similarity of their best-matching window.
 
         ``where`` is an extra Chroma metadata filter. With ``query_is_passage`` the query is
         embedded like a document (no query instruction), e.g. a HyDE passage.
         """
-        n = min(k, self.count())
-        if n <= 0 or not query.strip():
+        total = self.window_count()
+        if k <= 0 or total <= 0 or not query.strip():
             return []
         clauses: list[dict[str, Any]] = [] if include_quarantined else [{"quarantined": False}]
         if where:
@@ -481,26 +559,36 @@ class ChunkIndex:
             if query_is_passage
             else self.embedder.embed_query(query)
         )
-        res = self._collection.query(
-            query_embeddings=[vector],  # type: ignore[arg-type]
-            n_results=n,
-            where=combined,  # type: ignore[arg-type]
-            include=["documents", "metadatas", "distances"],
-        )
-        ids = res["ids"][0]
-        docs = res["documents"][0]  # type: ignore[index]
-        metas = res["metadatas"][0]  # type: ignore[index]
-        dists = res["distances"][0]  # type: ignore[index]
+        # Windows come back best first, so the first window seen per chunk is its best.
+        best: dict[str, tuple[float, str, dict[str, Any]]] = {}
+        n = min(k * DENSE_OVERSAMPLE, total)
+        for _ in range(_DENSE_ROUNDS):
+            res = self._collection.query(
+                query_embeddings=[vector],  # type: ignore[arg-type]
+                n_results=n,
+                where=combined,  # type: ignore[arg-type]
+                include=["documents", "metadatas", "distances"],
+            )
+            best = {}
+            docs = res["documents"][0]  # type: ignore[index]
+            metas = res["metadatas"][0]  # type: ignore[index]
+            dists = res["distances"][0]  # type: ignore[index]
+            for doc, meta, dist in zip(docs, metas, dists, strict=True):
+                parent = str(meta["parent_id"])
+                if parent not in best:
+                    best[parent] = (1.0 - float(dist), doc, dict(meta))  # cosine similarity
+            if len(best) >= k or len(docs) < n or n >= total:
+                break  # enough chunks, or every matching window was returned
+            n = min(n * DENSE_OVERSAMPLE, total)
+        ranked = list(best.items())[:k]
         return [
             ScoredChunk(
-                chunk=chunk_from_record(cid, doc, dict(meta)),
-                score=1.0 - float(dist),  # cosine similarity
+                chunk=chunk_from_record(cid, doc, meta),
+                score=score,
                 rank=rank,
                 source="dense",
             )
-            for rank, (cid, doc, meta, dist) in enumerate(
-                zip(ids, docs, metas, dists, strict=True), start=1
-            )
+            for rank, (cid, (score, doc, meta)) in enumerate(ranked, start=1)
         ]
 
     def bm25_search(
@@ -514,6 +602,7 @@ class ChunkIndex:
 
 
 __all__ = [
+    "CHROMA_LAYOUT",
     "BM25Store",
     "ChunkIndex",
     "ChunkIndexError",
@@ -521,7 +610,10 @@ __all__ = [
     "ChunkPredicate",
     "Embedder",
     "SentenceTransformerEmbedder",
+    "WindowingEmbedder",
     "chunk_from_record",
     "chunk_metadata",
+    "document_windows",
     "tokenize",
+    "window_id",
 ]

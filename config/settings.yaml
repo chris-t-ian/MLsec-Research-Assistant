@@ -45,11 +45,17 @@ retrieval:
   embedding_model: BAAI/bge-small-en-v1.5
   query_instruction: "Represent this sentence for searching relevant passages: "
   embedding_batch_size: 32
+  # Chunks longer than the embedder's 512-token input are embedded as overlapping windows of
+  # its own tokens; a chunk scores as its best window. Changing this requires --rebuild.
+  embedding_window_overlap: 64
   collection_name: chunks
   # Cross-encoder for strategies with rerank: true (see config/strategies.yaml).
   reranker_model: BAAI/bge-reranker-base
-  # Reranker input length in tokens (query + chunk); 256 keeps CPU reranking affordable.
-  reranker_max_length: 256
+  # Reranker input length in tokens (query + text); longer chunks are cut at the end.
+  # rerank_windows: true scores every window of a chunk and keeps the best. On dev it was
+  # 2x slower with no gain in gold papers found (eval/results/tuning-20261204-164206), so off.
+  reranker_max_length: 512
+  rerank_windows: false
   reranker_batch_size: 16
   rrf_k: 60
 
