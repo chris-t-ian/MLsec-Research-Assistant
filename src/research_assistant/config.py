@@ -128,10 +128,16 @@ class RetrievalConfig(BaseModel):
     # for models that do not use one.
     query_instruction: str = "Represent this sentence for searching relevant passages: "
     embedding_batch_size: int = Field(default=32, gt=0)
+    # Chunks longer than the embedder's input length are embedded as windows of its own
+    # tokens that overlap by this many tokens (changing it requires a rebuild).
+    embedding_window_overlap: int = Field(default=64, ge=0, le=256)
     collection_name: str = "chunks"
     # Cross-encoder used by strategies with ``rerank: true``.
     reranker_model: str = "BAAI/bge-reranker-base"
-    reranker_max_length: int = Field(default=256, gt=0)
+    reranker_max_length: int = Field(default=512, gt=0)
+    # Score every window of a long chunk (query + window <= reranker_max_length) and keep
+    # the best; false scores only the start of each chunk (2x faster; no loss measured on dev).
+    rerank_windows: bool = False
     reranker_batch_size: int = Field(default=16, gt=0)
     # Reciprocal Rank Fusion constant: score = sum 1 / (rrf_k + rank).
     rrf_k: int = Field(default=60, gt=0)

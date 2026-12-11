@@ -503,7 +503,7 @@ def test_answer_markdown_adds_claim_badges_and_summary() -> None:
         "## LiRA\n"
         "- Shadow models are used ([1] Shokri et al. 2017). ✓ C1\n"
         "- The *attack* fails ([1] Shokri et al. 2017). ✗ C2\n\n"
-        "Uncited fact here today. ? C3\n\n"
+        "Uncited fact here today. ?\u2060\u2060\u2060\n\n"
         "_Claim check: 1 of 3 claims supported (1 unsupported, 1 without citation)_"
     )
 
@@ -537,7 +537,10 @@ async def test_claim_elements_highlight_evidence_and_escape(chainlit_context: No
     assert "[1] Shokri et al. 2017" in supported.content.replace("\\[", "[").replace("\\]", "]")
     assert fabricated.name == "✗ C2" and "Fabricated evidence" in fabricated.content
     assert "<img" not in fabricated.content.replace("\\<img", "")
-    assert uncited.name == "? C3" and "cites a source, so it was not checked" in uncited.content
+    assert uncited.name == "?\u2060\u2060\u2060" and "cites a source, so it was not checked" in (
+        uncited.content
+    )
+    assert "C3" not in uncited.content and "**No citation**" in uncited.content
 
 
 def test_verify_step_output() -> None:
@@ -571,7 +574,7 @@ async def test_borrowed_and_uncited_badges_are_grouped(chainlit_context: None) -
     out = render.answer_markdown(res).split("\n\n")[0]
     assert out == (
         "Shadow models mimic the target. They use similar data ([1] Shokri et al. 2017). "
-        "✓ C1 ◐ C2 One query is enough. ? C3"
+        "✓ C1 ◐ C2 One query is enough. ?\u2060\u2060\u2060"
     )
     panel = render.claim_element(checks[0], [cite()]).content
     assert "Cites (via the next cited sentence of the paragraph)" in panel

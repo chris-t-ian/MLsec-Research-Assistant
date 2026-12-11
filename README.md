@@ -2,7 +2,8 @@
 
 A cited research assistant for machine-learning privacy and security: membership inference,
 differential privacy and DP-SGD, model inversion, training-data extraction and prompt
-injection. Ask a question and a LangGraph agent searches a local index of 194 arXiv papers.
+injection, plus adjacent attacks on ML (adversarial examples, poisoning, unlearning). Ask a
+question and a LangGraph agent searches a local index of 215 arXiv papers.
 It can also call domain tools (DP accountant, citation graph, arXiv search, BibTeX). The
 answer cites a specific chunk of a specific paper for every claim. A second model then
 checks each cited sentence against the text it cites, and the UI marks it as supported,
@@ -17,7 +18,7 @@ leaks and exfiltration links before anyone sees it.
 
 ## Highlights
 
-- **Cited RAG over 194 papers.** Hybrid dense + BM25 retrieval with 7 configurable strategies;
+- **Cited RAG over 215 papers.** Hybrid dense + BM25 retrieval with 7 configurable strategies;
   every claim cites a numbered chunk, shown in a side panel
   ([RAG pipeline](#rag-pipeline), [Knowledge base](#knowledge-base)).
 - **Agent with 6 tools.** LangGraph tool calling (knowledge-base search, DP accountant,
@@ -32,7 +33,7 @@ leaks and exfiltration links before anyone sees it.
 - **Measured, not guessed.** Offline A/B evaluation with gold questions, an LLM judge and
   paired bootstrap confidence intervals ([Results](#results)).
 - **Built to be maintained.** Core logic separated from the Chainlit UI (enforced by a
-  test), typed Pydantic boundaries, resilient API wrappers, startup checks, 605 offline
+  test), typed Pydantic boundaries, resilient API wrappers, startup checks, 623 offline
   tests ([Architecture](#architecture), [Error handling](#error-handling)).
 
 ## Contents
@@ -152,8 +153,12 @@ claim points to the passage it came from.
    overlap, so a chunk never mixes sections. Each chunk carries metadata: arXiv ID, title,
    authors, year, section, topic and security flags.
 3. **Index.** Every chunk is embedded locally with `BAAI/bge-small-en-v1.5` (normalized, cosine
-   similarity) and stored in Chroma. The same chunks also go into a BM25 keyword index, since
-   exact terms such as "LiRA", "RDP" or "ε" matter in this domain.
+   similarity) and stored in Chroma. The embedder reads at most 512 of its own tokens, and an
+   800-token chunk is often longer in those tokens. Such a chunk is cut into overlapping windows
+   (510 tokens, 64 overlap) with the embedder's own tokenizer, and each window gets its own
+   vector (about 1.6 per chunk). A dense search scores a chunk by its best window, so no part of
+   a chunk is invisible to it. The same chunks also go into a BM25 keyword index, since exact
+   terms such as "LiRA", "RDP" or "ε" matter in this domain.
 4. **Retrieve** (`retrieval/`). A strategy from `config/strategies.yaml` decides how. Options:
    - dense search, BM25, or both fused with reciprocal rank fusion
      (`score = Σ 1 / (60 + rank)`);
@@ -161,7 +166,10 @@ claim points to the passage it came from.
      or decomposition into sub-questions;
    - self-query: the LLM extracts filters (year range, topic, authors) that go to Chroma as
      metadata filters;
-   - a cross-encoder reranker (`BAAI/bge-reranker-base`).
+   - a cross-encoder reranker (`BAAI/bge-reranker-base`), which reads the query and the first
+     ~480 tokens of a chunk. It can also score every window of a chunk and keep the best
+     (`rerank_windows: true`), but on dev that was 2× slower without finding more gold papers
+     (see [Results](#results)).
 
    Every strategy caps chunks per paper (2) for diversity and never returns quarantined
    chunks. The app default `baseline_dense_tuned` (dense, 12 chunks) was chosen on the dev
@@ -258,7 +266,7 @@ uv run just setup
 #    DEMO_USERNAME=demo / DEMO_PASSWORD=...   (the web login)
 #    SEMANTIC_SCHOLAR_API_KEY=...      (optional, higher rate limit)
 
-# 3. Download the corpus from arXiv (194 papers; arXiv allows one request every 3 s,
+# 3. Download the corpus from arXiv (215 papers; arXiv allows one request every 3 s,
 #    so this takes 20+ minutes). For a quick try, download only the first 5 papers:
 uv run just corpus        # or: uv run just corpus 5
 
@@ -298,15 +306,18 @@ sources: attack success rates, ε values and threat models differ between papers
 |---|---:|
 | Membership inference | 64 |
 | Differential privacy / DP-SGD | 37 |
-| Prompt injection | 33 |
-| Training-data extraction | 30 |
+| Prompt injection | 34 |
+| Training-data extraction | 31 |
 | Model inversion | 28 |
-| Other | 2 |
-| **Total** | **194** |
+| Adversarial examples | 9 |
+| Poisoning and backdoors | 3 |
+| Machine unlearning | 2 |
+| Other | 7 |
+| **Total** | **215** |
 
 - **Source:** arXiv papers listed in `data/papers.yaml` (IDs only; the papers are downloaded,
   not redistributed). LaTeX source is preferred over PDF for clean text and math.
-- **Size:** 7,970 chunks; about 1.7 GB raw sources and 0.2 GB index.
+- **Size:** 8,812 chunks; about 1.7 GB raw sources and 0.2 GB index.
 - **Coverage:** foundational and recent work, e.g. Shokri et al.'s membership inference
   attack, LiRA, DP-SGD and its accountants, training-data extraction from language models,
   and indirect prompt injection.
@@ -321,8 +332,8 @@ What the app does, by area, and where the code lives.
 
 | Area | What the project does | Where |
 |---|---|---|
-| Data collection and processing | 194 arXiv papers in 5 topics (`data/papers.yaml`), downloaded with a rate-limited client (1 request / 3 s). LaTeX source is parsed first (macros, `\input`, sections), with a PDF fallback. Section-aware chunks of ≤ 800 tokens with 100 overlap; 7,970 chunks in total. | `ingest/`, `scripts/build_corpus.py`, `scripts/ingest.py` |
-| Vector store and retrieval | Chroma (dense, local `bge-small-en-v1.5`) + BM25, fused by RRF. 7 configurable strategies: dense, hybrid, multi-query, HyDE, decomposition, self-query metadata filters, cross-encoder reranking, a per-paper chunk cap. | `retrieval/`, `config/strategies.yaml` |
+| Data collection and processing | 215 arXiv papers in 5 core and 4 adjacent topics (`data/papers.yaml`), downloaded with a rate-limited client (1 request / 3 s). LaTeX source is parsed first (macros, `\input`, sections), with a PDF fallback. Section-aware chunks of ≤ 800 tokens with 100 overlap; 8,812 chunks in total. | `ingest/`, `scripts/build_corpus.py`, `scripts/ingest.py` |
+| Vector store and retrieval | Chroma (dense, local `bge-small-en-v1.5`, long chunks embedded as 512-token windows) + BM25, fused by RRF. 7 configurable strategies: dense, hybrid, multi-query, HyDE, decomposition, self-query metadata filters, cross-encoder reranking, a per-paper chunk cap. | `retrieval/`, `config/strategies.yaml` |
 | Grounded generation with citations | The writer cites numbered chunks; markers are validated and rendered as author-year references with a side panel showing the exact chunk. Tool results are citable as `[T1]`. | `generation/` |
 | Agent and tools | LangGraph agent with 6 tools: knowledge-base search, arXiv search, arXiv ingest request (executed only after the user confirms in the UI), Semantic Scholar citation graph, DP-SGD privacy accountant (RDP and PLD), BibTeX export. Conversation memory per session. | `agent/`, `tools/` |
 | Answer quality control | Claim verification: a judge model checks every cited sentence against its chunks and must quote an evidence span (verified in the text). Policies: flag (badges), remove, regenerate once. | `verification/` |
@@ -351,7 +362,8 @@ What the app does, by area, and where the code lives.
 | Model loops on tools | Hard cap of 6 tool calls and 6 agent steps per turn | `test_agent.py` |
 | Ingest of an invalid ID, a paper already indexed, or the user cancels or does not answer (300 s) | Nothing is downloaded or written | `test_tools_arxiv.py`, `test_agent.py` |
 | Missing index, missing keys, invalid `settings.yaml`, unknown default strategy | Startup stops with a readable list of problems and the fix (e.g. `uv run just ingest`) | `test_hardening.py` |
-| Index built with another embedding model | Clear error telling to rebuild with `--rebuild` | `test_index.py` |
+| Index built with another embedding model or the old one-vector-per-chunk layout | Clear error telling to rebuild with `--rebuild` | `test_index.py`, `test_windows.py` |
+| A chunk longer than the embedder's or reranker's input | Split into overlapping windows; `scripts/check_embed_fit.py` checks that every token of the corpus is in some window | `test_windows.py` |
 | A model that is not in the configured list is requested | Friendly message; invalid chat settings are ignored and the previous value is kept | `test_agent.py` |
 | More than 20 messages per minute | "Please wait N seconds" | `test_hardening.py` |
 | arXiv tarball with path traversal or a zip bomb | Rejected at extraction (size and path checks) | `test_arxiv_fetch.py` |
@@ -422,6 +434,42 @@ The tuned default finds significantly more gold papers (dev: +0.16). The gain co
 the 4 extra chunks: the top-ranked chunks are the same (Δ MRR 0), and each search adds about
 2,000 context tokens (Δ +2,018 [+1,819, +2,201]).
 
+### Window embeddings: before / after (dev, same corpus)
+
+Chunks are capped at 800 answer-model tokens, but measured in the embedder's own tokens 58% of
+them were longer than its 512-token input, and 27% of all chunk text was never embedded. The
+reranker (then 256 tokens) cut 83% of chunks. Windows fixed that: every token is now seen by
+some window (`scripts/check_embed_fit.py`). Both runs use the same 215-paper corpus, the same 18
+dev questions and identical query rewrites (`--rewrites-from`); Δ are paired after − before
+(`eval/results/tuning-20261204-141651` → `tuning-20261204-160800`).
+
+| Strategy | Gold papers found | Recall@3 | MRR | Context tokens |
+|---|---|---|---|---|
+| `baseline_dense` | 0.50 → 0.46, Δ −0.04 [−0.10, +0.02] | 0.72 → 0.78 | 0.56 → 0.64, Δ +0.08 [0.00, +0.19] | +331 |
+| `baseline_dense_tuned` | 0.62 → 0.60, Δ −0.01 [−0.07, +0.04] | 0.72 → 0.78 | 0.57 → 0.64, Δ +0.08 [0.00, +0.18] | +596 |
+| `full_tuned` | 0.62 → 0.63, Δ +0.01 [−0.04, +0.06] | 0.89 → 0.89 | 0.80 → 0.83, Δ +0.03 [−0.02, +0.09] | +572 |
+
+No difference is detectable on dev. The first gold chunk tends to rank higher (MRR +0.08,
+the CI touching 0), the share of gold papers found does not change, and each search returns
+330–600 more context tokens, because best-window scoring favours long chunks. Reranking every
+window made `full_tuned` about 3× slower (18 s → 49 s per question on a laptop CPU; the
+"before" also included the rewriter calls). The embedding windows were kept because they remove
+a silent truncation, not because they measurably improved retrieval. No test-split run was made
+for this change.
+
+A third run (`tuning-20261204-164206`) separates the reranker from the embedder: `full_tuned`
+with embedding windows, but the reranker reading only the first 512 tokens of each chunk.
+
+| `full_tuned` reranker | Gold papers found | MRR | Context tokens | Latency per question |
+|---|---|---|---|---|
+| every window, best counts | 0.63 | 0.83 | 6,082 | 49 s |
+| first 512 tokens | 0.62 | 0.86 | 5,851 | 25 s |
+| Δ windows − first 512 | +0.01 [0.00, +0.03] | −0.03 [−0.09, 0.00] | +230 [+120, +343] | |
+
+Window reranking found one more gold paper on one question, ranked the first gold chunk
+slightly lower and returned more tokens, at twice the latency. It is therefore off by default
+(`rerank_windows: false`); the 512-token input (up from 256) stays.
+
 ### End-to-end A/B (answers): dev pilot
 
 `eval/results/20261122-133339`: 5 dev questions (4 in scope, 1 out of scope) × 5 strategies,
@@ -477,9 +525,11 @@ there are no numbers.
 
 What can go wrong or is weaker than it looks, and why.
 
-- **Small, curated corpus.** 194 papers (7,970 chunks) in five topics. Questions outside
-  them are refused or answered thinly. Papers added at runtime through the arXiv tool are
-  indexed the same way, but live ingestion is slow on CPU.
+- **Small, curated corpus.** 215 papers (8,812 chunks), mostly in five topics. Questions
+  outside them are refused or answered thinly. The 21 papers added later (adversarial
+  examples, poisoning, unlearning, ...) have no gold questions, so retrieval quality on them
+  is not measured. Papers added at runtime through the arXiv tool are indexed the same way,
+  but live ingestion is slow on CPU.
 - **Optimistic absolute recall.** The corpus and the gold questions were built together:
   papers were selected *for* the questions. Absolute recall (0.9+ "any gold paper") is
   therefore higher than for an open-ended literature search. The comparisons *between*
@@ -499,11 +549,14 @@ What can go wrong or is weaker than it looks, and why.
 - **Year labels** use the arXiv submission year, not the venue year (LiRA is "Carlini et al.
   2021", not S&P 2022).
 - **CPU latency.** The cross-encoder reranker takes tens of seconds per query on a laptop
-  CPU, so rerank strategies are not the interactive default. The first search after a
-  server start also waits for the embedding model and index to load.
-- **Chunks longer than the embedder's window.** Chunks are up to 800 tokens, but
-  `bge-small-en-v1.5` reads at most 512, so the dense retriever does not see the tail of long
-  chunks (BM25 does).
+  CPU, so rerank strategies are not the interactive default. For speed it reads only the
+  start of each chunk; scoring every window (`rerank_windows: true`) doubles the time. The first search after a server start also waits for the embedding model and
+  index to load.
+- **Window scoring is a heuristic.** A chunk scores as its best window, which slightly favours
+  long chunks (more windows, more chances to match). Window overlap (64) and oversampling (×3)
+  are untuned defaults, and each search now returns 330–600 more context tokens. The test-split
+  and end-to-end results above were measured with the earlier, truncating index and the
+  194-paper corpus.
 - **State is lost on restart.** Conversation memory (LangGraph `InMemorySaver`), the IDs
   trusted for ingest and the rate-limit counters live in RAM. Reopened threads show their
   messages, but not the source panels and charts (no blob storage configured).
@@ -519,8 +572,8 @@ What can go wrong or is weaker than it looks, and why.
 
 - Replace `InMemorySaver` with the SQLite checkpointer so memory and trusted IDs survive a
   restart; add blob storage so reopened threads restore source panels and charts.
-- Chunk to the embedder's 512-token window (or switch to a long-context embedding model) so
-  dense retrieval sees whole chunks.
+- Tune the window overlap and the best-window score (max vs. mean of the top 2) on dev, or
+  compare against a long-context embedding model.
 - Use the `suspicious` flag in retrieval: datamark those chunks or show a warning badge.
 - Faster reranking (smaller cross-encoder, ONNX, or a GPU) and an index warm-up at startup.
 - Retries for Hugging Face model downloads, and a shared rate-limit store (e.g. Redis) for
@@ -532,6 +585,8 @@ What can go wrong or is weaker than it looks, and why.
 
 - Finish the pending evaluations: the test-split end-to-end run, the independent-judge
   verification run, and hand labels for judge agreement and flag precision/recall.
+- Add gold questions for the new papers (adversarial examples, poisoning,
+  unlearning).
 - Write questions independently of paper selection (or by a second person) for honest
   absolute recall, and grow the gold set beyond 62 questions to narrow the CIs.
 - Red-team the scanner and the agent with more injection styles (multilingual, encoded,
