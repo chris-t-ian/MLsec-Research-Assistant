@@ -733,7 +733,8 @@ def security_notice(events: Sequence[SecurityEvent], blocked: bool) -> tuple[str
 # --------------------------------------------------------------------------- claim badges
 
 # One glyph per claim status. The badge after each sentence is a side element named
-# "<glyph> C<n>"; public/claims.js gives these element links the CSS classes
+# "<glyph> C<n>"; an uncited sentence was not checked, so its badge shows only "?" (see
+# claim_ref_name). public/claims.js gives these element links the CSS classes
 # claim-badge claim-<status> (public/custom.css), the glyph alone still reads without it.
 CLAIM_GLYPHS = {
     "supported": "✓",
@@ -749,8 +750,16 @@ CLAIM_LABELS = {
 }
 
 
+# Invisible word joiner. Chainlit links every occurrence of an element name in the message,
+# so a bare "?" would turn each question mark into a badge; n joiners keep the uncited
+# badge of claim n unique without showing a claim number.
+UNCITED_MARK = "\u2060"
+
+
 def claim_ref_name(check: ClaimCheck) -> str:
-    """Badge / side-element name of a claim, e.g. ``✓ C3``."""
+    """Badge / side-element name of a claim, e.g. ``✓ C3``; uncited claims show only ``?``."""
+    if check.status == "uncited":
+        return CLAIM_GLYPHS["uncited"] + UNCITED_MARK * check.index
     return f"{CLAIM_GLYPHS[check.status]} C{check.index}"
 
 
@@ -762,10 +771,10 @@ def _cited_names(check: ClaimCheck, citations: Sequence[Citation]) -> list[str]:
 def claim_element(check: ClaimCheck, citations: Sequence[Citation] = ()) -> cl.Text:
     """Side panel for one claim: verdict, rationale and the cited chunk with the evidence span
     in bold. All text from the answer and the papers is escaped."""
-    parts = [
-        f"**C{check.index} · {CLAIM_LABELS[check.status]}**",
-        f"> {md(strip_markers(check.sentence), 1500)}",
-    ]
+    heading = CLAIM_LABELS[check.status]
+    if check.status != "uncited":
+        heading = f"C{check.index} · {heading}"
+    parts = [f"**{heading}**", f"> {md(strip_markers(check.sentence), 1500)}"]
     if check.status == "uncited":
         parts.append(
             "This sentence states a fact, but neither it nor a later sentence of its paragraph "

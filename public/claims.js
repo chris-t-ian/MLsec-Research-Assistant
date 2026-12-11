@@ -1,6 +1,7 @@
 /* Research Assistant: claim badges.
    The answer carries one badge per checked sentence, a Chainlit element link named
-   "<glyph> C<n>" (glyph per status, see app/render.py CLAIM_GLYPHS). Element links have no
+   "<glyph> C<n>", or for an uncited sentence "?" followed by invisible word joiners
+   (U+2060) that keep the name unique (glyph per status, see app/render.py CLAIM_GLYPHS). Element links have no
    status hook, so this script adds the CSS classes "claim-badge claim-<status>" (styled in
    public/custom.css). Without it the badges still show their glyph. */
 (function () {
@@ -12,7 +13,7 @@
     unsupported: "Not supported by the cited source",
     uncited: "States a fact without a citation"
   };
-  var NAME = /^(✓|◐|✗|\?) C\d+$/;
+  var NAME = /^(?:(✓|◐|✗) C(\d+)|(\?)\u2060+)$/;
 
   function tag(root) {
     var links = root.querySelectorAll ? root.querySelectorAll("a.element-link:not(.claim-badge)") : [];
@@ -20,10 +21,10 @@
       var a = links[i];
       var m = NAME.exec((a.textContent || "").trim());
       if (!m) continue;
-      var status = STATUS[m[1]];
+      var status = STATUS[m[1] || m[3]];
       a.classList.add("claim-badge", "claim-" + status);
       a.setAttribute("title", TITLE[status]);
-      a.setAttribute("aria-label", TITLE[status] + ", claim " + a.textContent.trim().split(" C")[1]);
+      a.setAttribute("aria-label", m[2] ? TITLE[status] + ", claim " + m[2] : TITLE[status]);
     }
   }
 
